@@ -6,6 +6,7 @@ This script tests the NGS360 workflow registration functionality using mocks
 to avoid real AWS API calls.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -27,6 +28,13 @@ os.environ['DATA_LAKE_BUCKET'] = 'test-bucket'
 import ngs360_event_handler
 
 
+# NGS360 sends the CWL definition inline as plain text in `body`, alongside a
+# sha256 of that same text in `content_hash`. These two must stay in sync -- the
+# handler recomputes the hash and rejects the event if they disagree.
+SAMPLE_CWL = '{"cwlVersion": "v1.2", "class": "Workflow", "steps": []}'
+SAMPLE_CWL_HASH = hashlib.sha256(SAMPLE_CWL.encode('utf-8')).hexdigest()
+
+
 class TestNGS360WorkflowCreation:
     """Test NGS360 workflow creation functionality."""
 
@@ -44,7 +52,8 @@ class TestNGS360WorkflowCreation:
         # Valid event
         event = {
             'action': 'create_workflow',
-            'cwl_s3_path': 's3://test-bucket/workflows/hello-world.cwl',
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
             'name': 'hello-world-workflow',
             'id': 'ngs360-workflow-123'
         }
@@ -53,7 +62,7 @@ class TestNGS360WorkflowCreation:
 
         # Verify response
         assert response['statusCode'] == 200
-        assert response['workflow_id'] == 'wf-abc123456'
+        assert response['external_workflow_id'] == 'wf-abc123456'
         assert 'Workflow registered successfully with Docker images processed' in response['message']
 
         # Verify create_workflow was called with correct parameters
@@ -65,26 +74,55 @@ class TestNGS360WorkflowCreation:
         assert call_kwargs['definitionUri'] == 's3://test-bucket/workflow-zips/test.zip'
         assert call_kwargs['tags']['NGS360_workflow_id'] == 'ngs360-workflow-123'
 
-    def test_create_workflow_missing_cwl_s3_path(self):
-        """Test workflow creation with missing cwl_s3_path."""
+    @patch('ngs360_event_handler._process_workflow')
+    @patch('ngs360_event_handler.omics_client')
+    def test_create_workflow_merges_caller_tags(self, mock_omics_client, mock_process_workflow):
+        """Caller-supplied git_* tags ride along with NGS360_workflow_id."""
+        mock_process_workflow.return_value = 's3://test-bucket/workflow-zips/test.zip'
+        mock_omics_client.create_workflow.return_value = {
+            'id': 'wf-tagged',
+            'arn': 'arn:aws:omics:us-east-1:123456789012:workflow/wf-tagged'
+        }
+
+        event = {
+            'action': 'create_workflow',
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
+            'name': 'tagged-workflow',
+            'id': 'ngs360-workflow-tags',
+            'tags': {'git_commit': 'deadbeef', 'ngs360_env': 'dev'},
+        }
+
+        response = ngs360_event_handler.create_workflow(event)
+
+        assert response['statusCode'] == 200
+        tags = mock_omics_client.create_workflow.call_args[1]['tags']
+        assert tags['git_commit'] == 'deadbeef'
+        assert tags['ngs360_env'] == 'dev'
+        # NGS360_workflow_id is written last so it wins over a caller duplicate
+        assert tags['NGS360_workflow_id'] == 'ngs360-workflow-tags'
+
+    def test_create_workflow_missing_body(self):
+        """Test workflow creation with missing body."""
         event = {
             'action': 'create_workflow',
             'name': 'hello-world-workflow',
             'id': 'ngs360-workflow-123'
-            # Missing cwl_s3_path
+            # Missing body
         }
 
         response = ngs360_event_handler.create_workflow(event)
 
         assert response['statusCode'] == 400
         assert response['error'] == 'ValidationError'
-        assert response['message'] == 'cwl_s3_path is required but not provided.'
+        assert response['message'] == 'body is required but not provided.'
 
     def test_create_workflow_missing_name(self):
         """Test workflow creation with missing name."""
         event = {
             'action': 'create_workflow',
-            'cwl_s3_path': 's3://test-bucket/workflows/hello-world.cwl',
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
             'id': 'ngs360-workflow-123'
             # Missing name
         }
@@ -99,7 +137,8 @@ class TestNGS360WorkflowCreation:
         """Test workflow creation with missing id."""
         event = {
             'action': 'create_workflow',
-            'cwl_s3_path': 's3://test-bucket/workflows/hello-world.cwl',
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
             'name': 'hello-world-workflow'
             # Missing id
         }
@@ -122,16 +161,17 @@ class TestNGS360WorkflowVersionCreation:
         mock_process_workflow.return_value = 's3://test-bucket/workflow-zips/test-v2.zip'
         mock_omics_client.create_workflow_version.return_value = {
             'id': 'wf-version-456',
-            'arn': 'arn:aws:omics:us-east-1:123456789012:workflow/wf-abc123456/version/wf-version-456',
-            'versionName': 'v2.0'
+            'arn': 'arn:aws:omics:us-east-1:123456789012:workflow/wf-abc123456/version/2',
+            'versionName': '2'
         }
 
         # Valid event
         event = {
             'action': 'create_workflow_version',
-            'omics_workflow_id': 'wf-abc123456',
-            'version_name': 'v2.0',
-            'cwl_s3_path': 's3://test-bucket/workflows/hello-world-v2.cwl',
+            'external_workflow_id': 'wf-abc123456',
+            'version_number': 2,
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
             'id': 'ngs360-version-123'
         }
 
@@ -139,8 +179,8 @@ class TestNGS360WorkflowVersionCreation:
 
         # Verify response
         assert response['statusCode'] == 200
-        assert response['version_name'] == 'v2.0'
-        assert response['omics_workflow_id'] == 'wf-abc123456'
+        assert response['version_name'] == '2'
+        assert response['external_workflow_id'] == 'wf-abc123456'
         assert 'Workflow version created successfully with Docker images processed' in response['message']
 
         # Verify create_workflow_version was called with correct parameters
@@ -148,49 +188,95 @@ class TestNGS360WorkflowVersionCreation:
         call_kwargs = mock_omics_client.create_workflow_version.call_args[1]
 
         assert call_kwargs['workflowId'] == 'wf-abc123456'
-        assert call_kwargs['versionName'] == 'v2.0'
         assert call_kwargs['definitionUri'] == 's3://test-bucket/workflow-zips/test-v2.zip'
         assert call_kwargs['tags']['NGS360_workflow_id'] == 'ngs360-version-123'
 
-    def test_create_workflow_version_missing_omics_workflow_id(self):
-        """Test workflow version creation with missing omics_workflow_id."""
+    @patch('ngs360_event_handler._process_workflow')
+    @patch('ngs360_event_handler.omics_client')
+    def test_version_number_is_stringified(self, mock_omics_client, mock_process_workflow):
+        """NGS360 sends version_number as an int; the Omics API models
+        versionName as a string, and botocore validates types before the
+        call -- so it has to be converted, not passed through."""
+        mock_process_workflow.return_value = 's3://test-bucket/workflow-zips/v7.zip'
+        mock_omics_client.create_workflow_version.return_value = {
+            'id': 'wf-version-7',
+            'arn': 'arn:aws:omics:us-east-1:123456789012:workflow/wf-abc/version/7',
+            'versionName': '7'
+        }
+
         event = {
             'action': 'create_workflow_version',
-            'version_name': 'v2.0',
-            'cwl_s3_path': 's3://test-bucket/workflows/hello-world-v2.cwl',
+            'external_workflow_id': 'wf-abc123456',
+            'version_number': 7,          # int, as APIServer's WorkflowVersion.version is
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
+            'id': 'ngs360-version-7'
+        }
+
+        response = ngs360_event_handler.create_workflow_version(event)
+
+        assert response['statusCode'] == 200
+        version_name = mock_omics_client.create_workflow_version.call_args[1]['versionName']
+        assert version_name == '7'
+        assert isinstance(version_name, str)
+
+    def test_create_workflow_version_missing_external_workflow_id(self):
+        """Test workflow version creation with missing external_workflow_id."""
+        event = {
+            'action': 'create_workflow_version',
+            'version_number': 2,
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
             'id': 'ngs360-version-123'
-            # Missing omics_workflow_id
+            # Missing external_workflow_id
         }
 
         response = ngs360_event_handler.create_workflow_version(event)
 
         assert response['statusCode'] == 400
         assert response['error'] == 'ValidationError'
-        assert response['message'] == 'omics_workflow_id is required but not provided.'
+        assert response['message'] == 'external_workflow_id is required but not provided.'
 
-    def test_create_workflow_version_missing_version_name(self):
-        """Test workflow version creation with missing version_name."""
+    def test_create_workflow_version_missing_version_number(self):
+        """Test workflow version creation with missing version_number."""
         event = {
             'action': 'create_workflow_version',
-            'omics_workflow_id': 'wf-abc123456',
-            'cwl_s3_path': 's3://test-bucket/workflows/hello-world-v2.cwl',
+            'external_workflow_id': 'wf-abc123456',
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
             'id': 'ngs360-version-123'
-            # Missing version_name
+            # Missing version_number
         }
 
         response = ngs360_event_handler.create_workflow_version(event)
 
         assert response['statusCode'] == 400
         assert response['error'] == 'ValidationError'
-        assert response['message'] == 'version_name is required but not provided.'
+        assert response['message'] == 'version_number is required but not provided.'
+
+    def test_create_workflow_version_missing_body(self):
+        """Test workflow version creation with missing body."""
+        event = {
+            'action': 'create_workflow_version',
+            'external_workflow_id': 'wf-abc123456',
+            'version_number': 2,
+            'id': 'ngs360-version-123'
+            # Missing body
+        }
+
+        response = ngs360_event_handler.create_workflow_version(event)
+
+        assert response['statusCode'] == 400
+        assert response['error'] == 'ValidationError'
+        assert response['message'] == 'body is required but not provided.'
 
     @pytest.mark.parametrize("event,expected_field", [
         # Missing all required fields
-        ({'action': 'create_workflow'}, 'cwl_s3_path'),
+        ({'action': 'create_workflow'}, 'body'),
         # Missing name and id
-        ({'action': 'create_workflow', 'cwl_s3_path': 's3://bucket/workflow.cwl'}, 'name'),
-        # Missing cwl_s3_path and id
-        ({'action': 'create_workflow', 'name': 'test-workflow'}, 'cwl_s3_path'),
+        ({'action': 'create_workflow', 'body': SAMPLE_CWL}, 'name'),
+        # Missing body and id
+        ({'action': 'create_workflow', 'name': 'test-workflow'}, 'body'),
     ])
     def test_register_workflow_missing_multiple_fields(self, event, expected_field):
         """Test workflow registration with multiple missing fields scenarios."""
@@ -209,7 +295,8 @@ class TestNGS360WorkflowVersionCreation:
 
         event = {
             'action': 'create_workflow',
-            'cwl_s3_path': 's3://test-bucket/workflows/invalid.cwl',
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
             'name': 'invalid-workflow',
             'id': 'ngs360-workflow-456'
         }
@@ -223,7 +310,11 @@ class TestNGS360WorkflowVersionCreation:
     @patch('ngs360_event_handler._process_workflow')
     @patch('ngs360_event_handler.omics_client')
     def test_register_workflow_with_minimal_event(self, mock_omics_client, mock_process_workflow):
-        """Test workflow registration with minimal required fields only."""
+        """Test workflow registration with minimal required fields only.
+
+        content_hash is optional today -- the handler only verifies it when
+        present -- so a body with no hash alongside it still registers.
+        """
         # Set up mocks
         mock_process_workflow.return_value = 's3://test-bucket/workflow-zips/minimal.zip'
         mock_omics_client.create_workflow.return_value = {
@@ -233,7 +324,7 @@ class TestNGS360WorkflowVersionCreation:
 
         # Minimal valid event
         event = {
-            'cwl_s3_path': 's3://test-bucket/minimal.cwl',
+            'body': SAMPLE_CWL,
             'name': 'minimal-workflow',
             'id': 'ngs360-minimal-1'
         }
@@ -242,19 +333,19 @@ class TestNGS360WorkflowVersionCreation:
 
         # Verify successful response
         assert response['statusCode'] == 200
-        assert response['workflow_id'] == 'wf-minimal123'
+        assert response['external_workflow_id'] == 'wf-minimal123'
 
         # Verify API was called with correct minimal parameters
         mock_omics_client.create_workflow.assert_called_once()
         call_kwargs = mock_omics_client.create_workflow.call_args[1]
-        
+
         expected_params = {
             'name': 'minimal-workflow',
             'engine': 'CWL',
             'definitionUri': 's3://test-bucket/workflow-zips/minimal.zip',
             'tags': {'NGS360_workflow_id': 'ngs360-minimal-1'}
         }
-        
+
         for key, value in expected_params.items():
             assert call_kwargs[key] == value
 
@@ -267,13 +358,14 @@ class TestNGS360EventHandler:
         """Test routing of create_workflow action."""
         mock_create_workflow.return_value = {
             'statusCode': 200,
-            'workflow_id': 'wf-test123'
+            'external_workflow_id': 'wf-test123'
         }
 
         event = {
             'source': 'ngs360',
             'action': 'create_workflow',
-            'cwl_s3_path': 's3://test-bucket/workflow.cwl',
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
             'name': 'test-workflow',
             'id': 'ngs360-test-1'
         }
@@ -283,23 +375,24 @@ class TestNGS360EventHandler:
         # Verify create_workflow was called
         mock_create_workflow.assert_called_once_with(event)
         assert response['statusCode'] == 200
-        assert response['workflow_id'] == 'wf-test123'
+        assert response['external_workflow_id'] == 'wf-test123'
 
     @patch('ngs360_event_handler.create_workflow_version')
     def test_ngs360_event_handler_create_workflow_version(self, mock_create_workflow_version):
         """Test routing of create_workflow_version action."""
         mock_create_workflow_version.return_value = {
             'statusCode': 200,
-            'version_name': 'v2.0',
-            'omics_workflow_id': 'wf-abc123456'
+            'version_name': '2',
+            'external_workflow_id': 'wf-abc123456'
         }
 
         event = {
             'source': 'ngs360',
             'action': 'create_workflow_version',
-            'omics_workflow_id': 'wf-abc123456',
-            'version_name': 'v2.0',
-            'cwl_s3_path': 's3://test-bucket/workflow-v2.cwl',
+            'external_workflow_id': 'wf-abc123456',
+            'version_number': 2,
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
             'id': 'ngs360-version-1'
         }
 
@@ -308,15 +401,15 @@ class TestNGS360EventHandler:
         # Verify create_workflow_version was called
         mock_create_workflow_version.assert_called_once_with(event)
         assert response['statusCode'] == 200
-        assert response['version_name'] == 'v2.0'
-        assert response['omics_workflow_id'] == 'wf-abc123456'
+        assert response['version_name'] == '2'
+        assert response['external_workflow_id'] == 'wf-abc123456'
 
     def test_ngs360_event_handler_unknown_action(self):
         """Test handling of unknown actions (expected error scenario)."""
         event = {
             'source': 'ngs360',
             'action': 'unknown_action',
-            'cwl_s3_path': 's3://test-bucket/workflow.cwl'
+            'body': SAMPLE_CWL
         }
 
         response = ngs360_event_handler.ngs360_event_handler(event)
@@ -331,7 +424,7 @@ class TestNGS360EventHandler:
         """Test handling of events with missing action (expected error scenario)."""
         event = {
             'source': 'ngs360',
-            'cwl_s3_path': 's3://test-bucket/workflow.cwl',
+            'body': SAMPLE_CWL,
             'name': 'test-workflow',
             'id': 'ngs360-test-2'
             # Missing action field
@@ -348,7 +441,7 @@ class TestNGS360EventHandler:
         event = {
             'source': 'ngs360',
             'action': '',
-            'cwl_s3_path': 's3://test-bucket/workflow.cwl',
+            'body': SAMPLE_CWL,
             'name': 'test-workflow',
             'id': 'ngs360-test-3'
         }
@@ -378,9 +471,11 @@ class TestNGS360Integration:
         event = {
             'source': 'ngs360',
             'action': 'create_workflow',
-            'cwl_s3_path': 's3://ngs360-workflows/production/alignment-pipeline.cwl',
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
             'name': 'alignment-pipeline-v2',
-            'id': 'ngs360-alignment-pipeline-42'
+            'id': 'ngs360-alignment-pipeline-42',
+            'tags': {'git_commit': 'abc123', 'ngs360_env': 'dev'},
         }
 
         # Call the main event handler
@@ -388,17 +483,18 @@ class TestNGS360Integration:
 
         # Verify successful response
         assert response['statusCode'] == 200
-        assert response['workflow_id'] == 'wf-integration123'
+        assert response['external_workflow_id'] == 'wf-integration123'
         assert 'Workflow registered successfully with Docker images processed' in response['message']
 
         # Verify AWS API was called correctly
         mock_omics_client.create_workflow.assert_called_once()
         call_kwargs = mock_omics_client.create_workflow.call_args[1]
-        
+
         assert call_kwargs['name'] == 'alignment-pipeline-v2'
         assert call_kwargs['engine'] == 'CWL'
         assert call_kwargs['definitionUri'] == 's3://test-bucket/workflow-zips/integration.zip'
         assert call_kwargs['tags']['NGS360_workflow_id'] == 'ngs360-alignment-pipeline-42'
+        assert call_kwargs['tags']['git_commit'] == 'abc123'
 
     @patch('ngs360_event_handler._process_workflow')
     @patch('ngs360_event_handler.omics_client')
@@ -408,17 +504,18 @@ class TestNGS360Integration:
         mock_process_workflow.return_value = 's3://test-bucket/workflow-zips/integration-v2.zip'
         mock_omics_client.create_workflow_version.return_value = {
             'id': 'wf-version-integration456',
-            'arn': 'arn:aws:omics:us-east-1:123456789012:workflow/wf-abc123/version/wf-version-integration456',
-            'versionName': 'v3.0-production'
+            'arn': 'arn:aws:omics:us-east-1:123456789012:workflow/wf-abc123/version/3',
+            'versionName': '3'
         }
 
         # Complete event as would be received by lambda handler
         event = {
             'source': 'ngs360',
             'action': 'create_workflow_version',
-            'omics_workflow_id': 'wf-abc123',
-            'version_name': 'v3.0-production',
-            'cwl_s3_path': 's3://ngs360-workflows/production/alignment-pipeline-v3.cwl',
+            'external_workflow_id': 'wf-abc123',
+            'version_number': 3,
+            'body': SAMPLE_CWL,
+            'content_hash': SAMPLE_CWL_HASH,
             'id': 'ngs360-alignment-pipeline-v3-100'
         }
 
@@ -427,15 +524,15 @@ class TestNGS360Integration:
 
         # Verify successful response
         assert response['statusCode'] == 200
-        assert response['version_name'] == 'v3.0-production'
-        assert response['omics_workflow_id'] == 'wf-abc123'
+        assert response['version_name'] == '3'
+        assert response['external_workflow_id'] == 'wf-abc123'
         assert 'Workflow version created successfully with Docker images processed' in response['message']
 
         # Verify AWS API was called correctly
         mock_omics_client.create_workflow_version.assert_called_once()
         call_kwargs = mock_omics_client.create_workflow_version.call_args[1]
-        
+
         assert call_kwargs['workflowId'] == 'wf-abc123'
-        assert call_kwargs['versionName'] == 'v3.0-production'
+        assert call_kwargs['versionName'] == '3'
         assert call_kwargs['definitionUri'] == 's3://test-bucket/workflow-zips/integration-v2.zip'
         assert call_kwargs['tags']['NGS360_workflow_id'] == 'ngs360-alignment-pipeline-v3-100'
