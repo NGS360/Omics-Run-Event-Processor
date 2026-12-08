@@ -232,7 +232,8 @@ def create_workflow_zip(updated_cwl_content, workflow_id):
         workflow_id: Workflow ID for naming
 
     Returns:
-        tuple: (local_zip_path, s3_zip_path) for HealthOmics call and record keeping
+        str: s3_zip_path -- the S3 URI of the uploaded ZIP, passed to
+            HealthOmics as definitionUri and kept for the record trail
     """
     try:
         bucket_name = os.environ['DATA_LAKE_BUCKET']
@@ -272,10 +273,11 @@ def _process_workflow(event):
         event: Lambda event containing workflow request
 
     Returns:
-        tuple: s3_zip_path
+        str: s3_zip_path -- the S3 URI of the ZIP holding the migrated CWL
 
     Raises:
-        Exception: Any error during processing
+        ValueError: body is not a string, or content_hash does not match it
+        Exception: Any other error during processing
     """
     # Get AWS configuration from environment variables
     ecr_account = os.environ['ECR_ACCOUNT']
