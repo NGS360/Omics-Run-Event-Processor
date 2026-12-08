@@ -284,8 +284,20 @@ def _process_workflow(event):
     logger.info(f"Using AWS configuration: ECR_ACCOUNT={ecr_account}, "
                 f"ECR_REGION={ecr_region}, DOCKER_PREFIX={docker_prefix}")
 
-    # Download packed CWL from S3
-    cwl_content = download_cwl_from_s3(event['cwl_s3_path'])
+    # Get file content from body
+    if event['body'].startswith("s3://"):
+	    cwl_content = download_cwl_from_s3(event['body'])
+    else:
+        cwl_content = event['body']
+
+    if 'content_hash' in event:
+        cwl_content_hash = hashlib.sha256(cwl_content).hexdigest()
+        if cwl_content_hash != event['content_hash']:
+            return {
+                'statusCode': 400,
+                'error': 'ValidationError',
+                'message': "Content hash does not match for body."
+            }
 
     # Migrate Docker images and update CWL URLs
     updated_cwl_content = migrate_docker_images_with_crane(
@@ -309,7 +321,10 @@ def create_workflow(event):
     {
         "action": "create_workflow",
         "name": "workflow-name",
-        "cwl_s3_path": "s3://bucket/path/to/packed.cwl",
+        "tags": tags,
+        "body": workflow.body,
+        "content_hash": workflow.content_hash,
+        "version_number": workflow.version,
         "id": "ngs360-workflow-id"
     }
     """
@@ -317,7 +332,7 @@ def create_workflow(event):
                 f"{json.dumps(event, default=str)[:500]}...")
 
     # Validate required fields
-    required_fields = ['cwl_s3_path', 'name', 'id']
+    required_fields = ['body', 'name', 'id']
     for field in required_fields:
         if field not in event:
             logger.error(f"{field} is required but not provided.")
@@ -349,13 +364,13 @@ def create_workflow(event):
 
         logger.info(f"Creating Omics workflow with parameters: {kwargs}")
         response = omics_client.create_workflow(**kwargs)
-        workflow_id = response['id']
+        external_workflow_id = response['id']
         workflow_arn = response['arn']
         logger.info(f"Successfully registered workflow {workflow_arn} using ZIP: {s3_zip_path}")
 
         return {
             'statusCode': 200,
-            'workflow_id': workflow_id,
+            'external_workflow_id': external_workflow_id,
             'arn': workflow_arn,
             'zip_s3_path': s3_zip_path,
             'message': f'Workflow registered successfully with Docker images processed'
@@ -378,17 +393,20 @@ def create_workflow_version(event):
     Expected event structure:
     {
         "action": "create_workflow_version",
-        "omics_workflow_id": "1234567",
-        "version_name": "version-name",
-        "cwl_s3_path": "s3://bucket/path/to/packed.cwl",
         "id": "ngs360-workflow-id"
+        "tags": tags,
+        "body": workflow.body,
+        "content_hash": workflow.content_hash,
+        "id": str(workflow.workflow.id),
+        "version_number": workflow.version,
+        "external_workflow_id": first_version,
     }
     """
     logger.info(f"Received workflow version creation request: "
                 f"{json.dumps(event, default=str)[:500]}...")
 
     # Validate required fields
-    required_fields = ['omics_workflow_id', 'cwl_s3_path', 'version_name', 'id']
+    required_fields = ['external_workflow_id', 'body', 'version_number', 'id']
     for field in required_fields:
         if field not in event:
             logger.error(f"{field} is required but not provided.")
@@ -411,8 +429,8 @@ def create_workflow_version(event):
 
         # Create workflow version with HealthOmics
         kwargs = {
-            'workflowId': event['omics_workflow_id'],  # Existing workflow ID
-            'versionName': event['version_name'], # Version name
+            'workflowId': event['external_workflow_id'],  # Existing workflow ID
+            'versionName': event['version_number'], # Version name
             'definitionUri': s3_zip_path,     # S3 ZIP path
             'main': 'workflow.packed.cwl',    # Main CWL file in ZIP
             'tags': tags,
@@ -423,12 +441,12 @@ def create_workflow_version(event):
         version_name = response['versionName']
         workflow_arn = response['arn']
 
-        logger.info(f"Successfully created workflow version {version_name} for workflow {event['omics_workflow_id']}")
+        logger.info(f"Successfully created workflow version {version_name} for workflow {event['external_workflow_id']}")
 
         return {
             'statusCode': 200,
             'version_name': version_name,
-            'omics_workflow_id': event['omics_workflow_id'],
+            'external_workflow_id': event['external_workflow_id'],
             'arn': workflow_arn,
             'zip_s3_path': s3_zip_path,
             'message': f'Workflow version created successfully with Docker images processed'
