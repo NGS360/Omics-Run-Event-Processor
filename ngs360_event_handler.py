@@ -286,7 +286,7 @@ def _process_workflow(event):
                 f"ECR_REGION={ecr_region}, DOCKER_PREFIX={docker_prefix}")
 
     # Get file content from body
-	if not isinstance(event['body'], str):
+    if not isinstance(event['body'], str):
         raise ValueError(
             f"body must be a string, got {type(event['body']).__name__}"
         )
