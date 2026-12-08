@@ -9,6 +9,7 @@ import subprocess
 from datetime import datetime
 import boto3
 from logger import get_logger
+import hashlib
 
 logger = get_logger()
 omics_client = boto3.client('omics')
@@ -271,7 +272,7 @@ def _process_workflow(event):
         event: Lambda event containing workflow request
 
     Returns:
-        tuple: (s3_zip_path, ecr_account, ecr_region, docker_prefix)
+        tuple: s3_zip_path
 
     Raises:
         Exception: Any error during processing
@@ -285,19 +286,22 @@ def _process_workflow(event):
                 f"ECR_REGION={ecr_region}, DOCKER_PREFIX={docker_prefix}")
 
     # Get file content from body
+	if not isinstance(event['body'], str):
+        raise ValueError(
+            f"body must be a string, got {type(event['body']).__name__}"
+        )
     if event['body'].startswith("s3://"):
-	    cwl_content = download_cwl_from_s3(event['body'])
+        cwl_content = download_cwl_from_s3(event['body'])
     else:
         cwl_content = event['body']
 
     if 'content_hash' in event:
-        cwl_content_hash = hashlib.sha256(cwl_content).hexdigest()
+        cwl_content_hash = hashlib.sha256(cwl_content.encode('utf-8')).hexdigest()
         if cwl_content_hash != event['content_hash']:
-            return {
-                'statusCode': 400,
-                'error': 'ValidationError',
-                'message': "Content hash does not match for body."
-            }
+            raise ValueError(
+                f"Content hash does not match for body: "
+                f"event={event['content_hash']}, computed={cwl_content_hash}"
+            )
 
     # Migrate Docker images and update CWL URLs
     updated_cwl_content = migrate_docker_images_with_crane(
@@ -397,7 +401,6 @@ def create_workflow_version(event):
         "tags": tags,
         "body": workflow.body,
         "content_hash": workflow.content_hash,
-        "id": str(workflow.workflow.id),
         "version_number": workflow.version,
         "external_workflow_id": first_version,
     }
@@ -430,7 +433,7 @@ def create_workflow_version(event):
         # Create workflow version with HealthOmics
         kwargs = {
             'workflowId': event['external_workflow_id'],  # Existing workflow ID
-            'versionName': event['version_number'], # Version name
+            'versionName': str(event['version_number']), # Version name
             'definitionUri': s3_zip_path,     # S3 ZIP path
             'main': 'workflow.packed.cwl',    # Main CWL file in ZIP
             'tags': tags,
