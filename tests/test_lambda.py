@@ -58,13 +58,14 @@ class TestLambdaHandlerRouting:
         """Test routing of NGS360 events."""
         mock_ngs360_handler.return_value = {
             'statusCode': 200,
-            'workflow_id': 'wf-abc123'
+            'external_workflow_id': 'wf-abc123'
         }
 
         event = {
             'source': 'ngs360',
-            'action': 'register_workflow',
-            'cwl_s3_path': 's3://bucket/workflow.cwl',
+            'action': 'create_workflow',
+            'body': '{"cwlVersion": "v1.2", "class": "Workflow"}',
+            'content_hash': 'f0a1b2c3',
             'name': 'test-workflow',
             'id': 'ngs360-123'
         }
@@ -73,7 +74,7 @@ class TestLambdaHandlerRouting:
 
         mock_ngs360_handler.assert_called_once_with(event)
         assert response['statusCode'] == 200
-        assert response['workflow_id'] == 'wf-abc123'
+        assert response['external_workflow_id'] == 'wf-abc123'
 
     @patch('lambda.omics_event_handler')
     def test_lambda_handler_omics_routing(self, mock_omics_handler):

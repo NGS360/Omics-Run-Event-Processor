@@ -9,6 +9,7 @@ import subprocess
 from datetime import datetime
 import boto3
 from logger import get_logger
+import hashlib
 
 logger = get_logger()
 omics_client = boto3.client('omics')
@@ -231,7 +232,8 @@ def create_workflow_zip(updated_cwl_content, workflow_id):
         workflow_id: Workflow ID for naming
 
     Returns:
-        tuple: (local_zip_path, s3_zip_path) for HealthOmics call and record keeping
+        str: s3_zip_path -- the S3 URI of the uploaded ZIP, passed to
+            HealthOmics as definitionUri and kept for the record trail
     """
     try:
         bucket_name = os.environ['DATA_LAKE_BUCKET']
@@ -271,10 +273,11 @@ def _process_workflow(event):
         event: Lambda event containing workflow request
 
     Returns:
-        tuple: (s3_zip_path, ecr_account, ecr_region, docker_prefix)
+        str: s3_zip_path -- the S3 URI of the ZIP holding the migrated CWL
 
     Raises:
-        Exception: Any error during processing
+        ValueError: body is not a string, or content_hash does not match it
+        Exception: Any other error during processing
     """
     # Get AWS configuration from environment variables
     ecr_account = os.environ['ECR_ACCOUNT']
@@ -284,8 +287,23 @@ def _process_workflow(event):
     logger.info(f"Using AWS configuration: ECR_ACCOUNT={ecr_account}, "
                 f"ECR_REGION={ecr_region}, DOCKER_PREFIX={docker_prefix}")
 
-    # Download packed CWL from S3
-    cwl_content = download_cwl_from_s3(event['cwl_s3_path'])
+    # Get file content from body
+    if not isinstance(event['body'], str):
+        raise ValueError(
+            f"body must be a string, got {type(event['body']).__name__}"
+        )
+    if event['body'].startswith("s3://"):
+        cwl_content = download_cwl_from_s3(event['body'])
+    else:
+        cwl_content = event['body']
+
+    if 'content_hash' in event:
+        cwl_content_hash = hashlib.sha256(cwl_content.encode('utf-8')).hexdigest()
+        if cwl_content_hash != event['content_hash']:
+            raise ValueError(
+                f"Content hash does not match for body: "
+                f"event={event['content_hash']}, computed={cwl_content_hash}"
+            )
 
     # Migrate Docker images and update CWL URLs
     updated_cwl_content = migrate_docker_images_with_crane(
@@ -309,7 +327,10 @@ def create_workflow(event):
     {
         "action": "create_workflow",
         "name": "workflow-name",
-        "cwl_s3_path": "s3://bucket/path/to/packed.cwl",
+        "tags": tags,
+        "body": workflow.body,
+        "content_hash": workflow.content_hash,
+        "version_number": workflow.version,
         "id": "ngs360-workflow-id"
     }
     """
@@ -317,7 +338,7 @@ def create_workflow(event):
                 f"{json.dumps(event, default=str)[:500]}...")
 
     # Validate required fields
-    required_fields = ['cwl_s3_path', 'name', 'id']
+    required_fields = ['body', 'name', 'id']
     for field in required_fields:
         if field not in event:
             logger.error(f"{field} is required but not provided.")
@@ -349,13 +370,13 @@ def create_workflow(event):
 
         logger.info(f"Creating Omics workflow with parameters: {kwargs}")
         response = omics_client.create_workflow(**kwargs)
-        workflow_id = response['id']
+        external_workflow_id = response['id']
         workflow_arn = response['arn']
         logger.info(f"Successfully registered workflow {workflow_arn} using ZIP: {s3_zip_path}")
 
         return {
             'statusCode': 200,
-            'workflow_id': workflow_id,
+            'external_workflow_id': external_workflow_id,
             'arn': workflow_arn,
             'zip_s3_path': s3_zip_path,
             'message': f'Workflow registered successfully with Docker images processed'
@@ -378,17 +399,19 @@ def create_workflow_version(event):
     Expected event structure:
     {
         "action": "create_workflow_version",
-        "omics_workflow_id": "1234567",
-        "version_name": "version-name",
-        "cwl_s3_path": "s3://bucket/path/to/packed.cwl",
         "id": "ngs360-workflow-id"
+        "tags": tags,
+        "body": workflow.body,
+        "content_hash": workflow.content_hash,
+        "version_number": workflow.version,
+        "external_workflow_id": first_version,
     }
     """
     logger.info(f"Received workflow version creation request: "
                 f"{json.dumps(event, default=str)[:500]}...")
 
     # Validate required fields
-    required_fields = ['omics_workflow_id', 'cwl_s3_path', 'version_name', 'id']
+    required_fields = ['external_workflow_id', 'body', 'version_number', 'id']
     for field in required_fields:
         if field not in event:
             logger.error(f"{field} is required but not provided.")
@@ -411,8 +434,8 @@ def create_workflow_version(event):
 
         # Create workflow version with HealthOmics
         kwargs = {
-            'workflowId': event['omics_workflow_id'],  # Existing workflow ID
-            'versionName': event['version_name'], # Version name
+            'workflowId': event['external_workflow_id'],  # Existing workflow ID
+            'versionName': str(event['version_number']), # Version name
             'definitionUri': s3_zip_path,     # S3 ZIP path
             'main': 'workflow.packed.cwl',    # Main CWL file in ZIP
             'tags': tags,
@@ -423,12 +446,12 @@ def create_workflow_version(event):
         version_name = response['versionName']
         workflow_arn = response['arn']
 
-        logger.info(f"Successfully created workflow version {version_name} for workflow {event['omics_workflow_id']}")
+        logger.info(f"Successfully created workflow version {version_name} for workflow {event['external_workflow_id']}")
 
         return {
             'statusCode': 200,
             'version_name': version_name,
-            'omics_workflow_id': event['omics_workflow_id'],
+            'external_workflow_id': event['external_workflow_id'],
             'arn': workflow_arn,
             'zip_s3_path': s3_zip_path,
             'message': f'Workflow version created successfully with Docker images processed'
