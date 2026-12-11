@@ -431,10 +431,11 @@ def create_workflow_version(event):
         # key the caller might have sent by mistake.
         tags = dict(event.get('tags') or {})
         tags["NGS360_workflow_id"] = event['id']
+        workflowId = event['external_workflow_id'].split('/')[-1]
 
         # Create workflow version with HealthOmics
         kwargs = {
-            'workflowId': event['external_workflow_id'],  # Existing workflow ID
+            'workflowId': workflowId,  # Existing workflow ID
             'versionName': str(event['version_number']), # Version name
             'definitionUri': s3_zip_path,     # S3 ZIP path
             'main': 'workflow.packed.cwl',    # Main CWL file in ZIP
