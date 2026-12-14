@@ -596,5 +596,152 @@ class TestIntegration:
         assert callback_data['omics_run_id'] == 'omics-run-789'
 
 
+class TestLargeRunParameters:
+    """Offloading oversized run parameters to S3 via parametersUri."""
+
+    def setup_method(self):
+        """Set up test fixtures."""
+        os.environ['DATA_LAKE_BUCKET'] = 'test-data-lake'
+        os.environ.pop('RUN_PARAMETERS_SSE', None)
+
+    @staticmethod
+    def _event(parameters, task_name='big-task',
+               project_id='P-20251110-0003'):
+        return {
+            'action': 'submit_workflow',
+            'wes_run_id': 'wes-run-123',
+            'workflow_id': '1234567',
+            'workflow_engine_parameters': {
+                'outputUri': 's3://test-bucket/outputs/',
+                'name': task_name,
+            },
+            'parameters': parameters,
+            'tags': {'ProjectId': project_id, 'TaskName': task_name},
+        }
+
+    @staticmethod
+    def _oversized_parameters():
+        """Parameters that serialize to more than the inline threshold."""
+        threshold = ga4ghwes_event_handler.INLINE_PARAMETERS_THRESHOLD_BYTES
+        # Each entry is well over 40 bytes, so this comfortably exceeds the
+        # threshold while staying under the 100 MiB file maximum.
+        count = int(threshold // 40) + 100
+        return {
+            'inputs': [f's3://test-bucket/reads/sample_{i:06d}.fastq.gz'
+                       for i in range(count)]
+        }
+
+    @patch('ga4ghwes_event_handler.s3_client')
+    @patch('ga4ghwes_event_handler.omics_client')
+    def test_small_parameters_stay_inline(self, mock_omics, mock_s3):
+        """Parameters under the threshold are passed inline, not via S3."""
+        mock_omics.start_run.return_value = {'id': 'omics-run-789'}
+        parameters = {'input_file': 's3://test-bucket/input.fastq'}
+
+        result = ga4ghwes_event_handler.submit_omics_run(self._event(parameters))
+
+        assert result['statusCode'] == 200
+        assert 'parameters_uri' not in result
+        mock_s3.put_object.assert_not_called()
+
+        call_kwargs = mock_omics.start_run.call_args[1]
+        assert call_kwargs['parameters'] == parameters
+        assert 'parametersUri' not in call_kwargs
+
+    @patch('ga4ghwes_event_handler.s3_client')
+    @patch('ga4ghwes_event_handler.omics_client')
+    def test_large_parameters_offloaded_to_s3(self, mock_omics, mock_s3):
+        """Parameters over the threshold are written to S3 and passed by URI."""
+        mock_omics.start_run.return_value = {'id': 'omics-run-789'}
+        parameters = self._oversized_parameters()
+
+        result = ga4ghwes_event_handler.submit_omics_run(self._event(parameters))
+
+        assert result['statusCode'] == 200
+        expected_uri = ('s3://test-data-lake/Project/P-20251110-0003/'
+                        'run-parameters/wes-run-123.json')
+        assert result['parameters_uri'] == expected_uri
+
+        # StartRun gets parametersUri instead of parameters, never both.
+        call_kwargs = mock_omics.start_run.call_args[1]
+        assert call_kwargs['parametersUri'] == expected_uri
+        assert 'parameters' not in call_kwargs
+
+        # The object written to S3 round-trips to the original parameters.
+        mock_s3.put_object.assert_called_once()
+        put_kwargs = mock_s3.put_object.call_args[1]
+        assert put_kwargs['Bucket'] == 'test-data-lake'
+        assert put_kwargs['Key'] == ('Project/P-20251110-0003/run-parameters/'
+                                     'wes-run-123.json')
+        assert put_kwargs['ContentType'] == 'application/json'
+        assert put_kwargs['ServerSideEncryption'] == 'AES256'
+        assert json.loads(put_kwargs['Body'].decode('utf-8')) == parameters
+
+    @patch('ga4ghwes_event_handler.s3_client')
+    @patch('ga4ghwes_event_handler.omics_client')
+    def test_parameters_over_file_maximum_rejected(self, mock_omics, mock_s3):
+        """Parameters above the 100 MiB file quota are rejected up front."""
+        max_bytes = ga4ghwes_event_handler.PARAMETERS_FILE_MAX_BYTES
+        # Avoid building a 100 MiB dict: patch the ceiling down instead.
+        with patch.object(ga4ghwes_event_handler,
+                          'PARAMETERS_FILE_MAX_BYTES', 1000):
+            result = ga4ghwes_event_handler.submit_omics_run(
+                self._event(self._oversized_parameters())
+            )
+
+        assert result['statusCode'] == 400
+        assert result['error'] == 'ValidationError'
+        assert 'exceeds the HealthOmics maximum' in result['message']
+        mock_s3.put_object.assert_not_called()
+        mock_omics.start_run.assert_not_called()
+        # The real quota is untouched outside the patch.
+        assert ga4ghwes_event_handler.PARAMETERS_FILE_MAX_BYTES == max_bytes
+
+    @patch('ga4ghwes_event_handler.s3_client')
+    @patch('ga4ghwes_event_handler.omics_client')
+    def test_s3_put_failure_returns_500(self, mock_omics, mock_s3):
+        """A failed upload surfaces as an error and no run is started."""
+        mock_s3.put_object.side_effect = Exception('AccessDenied')
+
+        result = ga4ghwes_event_handler.submit_omics_run(
+            self._event(self._oversized_parameters())
+        )
+
+        assert result['statusCode'] == 500
+        assert result['error'] == 'OmicsSubmissionError'
+        assert 'AccessDenied' in result['message']
+        mock_omics.start_run.assert_not_called()
+
+    @patch('ga4ghwes_event_handler.s3_client')
+    @patch('ga4ghwes_event_handler.omics_client')
+    def test_project_id_sanitized(self, mock_omics, mock_s3):
+        """A project id from tags cannot escape the Project/ prefix."""
+        mock_omics.start_run.return_value = {'id': 'omics-run-789'}
+
+        result = ga4ghwes_event_handler.submit_omics_run(
+            self._event(self._oversized_parameters(),
+                        project_id='../P-2025 bad!')
+        )
+
+        assert result['statusCode'] == 200
+        put_kwargs = mock_s3.put_object.call_args[1]
+        assert put_kwargs['Key'] == ('Project/.._P-2025_bad_/run-parameters/'
+                                     'wes-run-123.json')
+
+    def test_key_follows_omics_bucket_layout(self):
+        """Keys sit under Project/<id>/run-parameters/ with no extra prefix."""
+        key = ga4ghwes_event_handler._parameters_s3_key(
+            'P-20251110-0003', 'wes-run-123')
+        assert key == 'Project/P-20251110-0003/run-parameters/wes-run-123.json'
+
+    def test_key_is_unique_per_wes_run(self):
+        """Keys must not collide across runs in the same project."""
+        key_a = ga4ghwes_event_handler._parameters_s3_key(
+            'P-20251110-0003', 'wes-run-a')
+        key_b = ga4ghwes_event_handler._parameters_s3_key(
+            'P-20251110-0003', 'wes-run-b')
+        assert key_a != key_b
+
+
 if __name__ == '__main__':
     pytest.main([__file__])

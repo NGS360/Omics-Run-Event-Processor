@@ -1,6 +1,7 @@
 
 import json
 import os
+import re
 import requests
 from datetime import datetime, timezone
 
@@ -10,8 +11,44 @@ from utils import get_auth_token
 
 logger = get_logger()
 omics_client = boto3.client('omics')
+s3_client = boto3.client('s3')
 
 API_SERVER = os.environ['API_SERVER']
+
+INLINE_PARAMETERS_MAX_BYTES = 256000
+INLINE_PARAMETERS_THRESHOLD_BYTES = INLINE_PARAMETERS_MAX_BYTES * 0.9
+PARAMETERS_FILE_MAX_BYTES = 104857600
+
+
+def _parameters_s3_key(project_id, wes_run_id) -> str:
+    """
+    Build the S3 key for an offloaded run parameters file, following the
+    existing omics bucket layout:
+
+        Project/<project id>/run-parameters/<wes run id>.json
+    """
+    # Both values reach us from the caller's tags, so keep them key-safe.
+    safe_project_id = re.sub(r'[^A-Za-z0-9._-]', '_', str(project_id))[:128]
+    safe_wes_run_id = re.sub(r'[^A-Za-z0-9._-]', '_', str(wes_run_id))[:128]
+    return f"Project/{safe_project_id}/run-parameters/{safe_wes_run_id}.json"
+
+
+def _offload_parameters_to_s3(parameters_bytes, project_id, wes_run_id) -> str:
+    """
+    Write run parameters to S3 and return the s3:// URI to hand to StartRun.
+    """
+    bucket = os.environ.get('DATA_LAKE_BUCKET')
+
+    key = _parameters_s3_key(project_id, wes_run_id)
+    put_kwargs = {
+        'Bucket': bucket,
+        'Key': key,
+        'Body': parameters_bytes,
+        'ContentType': 'application/json',
+        'ServerSideEncryption': 'AES256',
+    }
+    s3_client.put_object(**put_kwargs)
+    return f"s3://{bucket}/{key}"
 
 
 def submit_omics_run(event) -> dict:
@@ -73,12 +110,42 @@ def submit_omics_run(event) -> dict:
         kwargs = {
             'workflowId': workflow_id,
             'roleArn': os.environ['OMICS_ROLE_ARN'],
-            'parameters': event.get('parameters', {}),
             'outputUri': output_uri,
             'name': task_name,
             'tags': {'WESRunId': wes_run_id, **event.get('tags', {})},
             'retentionMode': 'REMOVE',
         }
+
+        # Pass run parameters inline when they fit, otherwise stage them in S3
+        # and pass the location instead. StartRun accepts 'parameters' or
+        # 'parametersUri', never both.
+        parameters = event.get('parameters', {})
+        parameters_bytes = json.dumps(parameters, separators=(',', ':')).encode('utf-8')
+        parameters_size = len(parameters_bytes)
+        parameters_uri = None
+
+        if parameters_size <= INLINE_PARAMETERS_THRESHOLD_BYTES:
+            kwargs['parameters'] = parameters
+        elif parameters_size > PARAMETERS_FILE_MAX_BYTES:
+            msg = (f"Run parameters are {parameters_size} bytes, which exceeds "
+                   f"the HealthOmics maximum of {PARAMETERS_FILE_MAX_BYTES} "
+                   f"bytes for a parameters file in S3")
+            logger.error(msg)
+            return {
+                'statusCode': 400,
+                'error': 'ValidationError',
+                'message': msg,
+            }
+        else:
+            parameters_uri = _offload_parameters_to_s3(
+                parameters_bytes, event['tags']['ProjectId'], wes_run_id
+            )
+            kwargs['parametersUri'] = parameters_uri
+            logger.info(
+                f"Run parameters are {parameters_size} bytes, over the inline "
+                f"threshold of {INLINE_PARAMETERS_THRESHOLD_BYTES}. Staged "
+                f"them at {parameters_uri} and passing parametersUri."
+            )
 
         # Add optional parameters if provided
         engine_params = ['workflowVersionName', 'cacheId', 'storageType', 'storageCapacity', "networkingMode", "configurationName"]
@@ -93,13 +160,16 @@ def submit_omics_run(event) -> dict:
         logger.info(f"Started Omics run {omics_run_id} "
                     f"for WES run {wes_run_id}")
 
-        return {
+        response_body = {
             'statusCode': 200,
             'omics_run_id': omics_run_id,
             'output_uri': output_uri,
             'message': 'Workflow submitted successfully',
             'wes_run_id': wes_run_id
         }
+        if parameters_uri:
+            response_body['parameters_uri'] = parameters_uri
+        return response_body
 
     except Exception as e:
         logger.error(f"Error submitting workflow: {str(e)}")
