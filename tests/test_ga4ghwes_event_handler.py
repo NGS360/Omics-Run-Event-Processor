@@ -679,26 +679,6 @@ class TestLargeRunParameters:
 
     @patch('ga4ghwes_event_handler.s3_client')
     @patch('ga4ghwes_event_handler.omics_client')
-    def test_parameters_over_file_maximum_rejected(self, mock_omics, mock_s3):
-        """Parameters above the 100 MiB file quota are rejected up front."""
-        max_bytes = ga4ghwes_event_handler.PARAMETERS_FILE_MAX_BYTES
-        # Avoid building a 100 MiB dict: patch the ceiling down instead.
-        with patch.object(ga4ghwes_event_handler,
-                          'PARAMETERS_FILE_MAX_BYTES', 1000):
-            result = ga4ghwes_event_handler.submit_omics_run(
-                self._event(self._oversized_parameters())
-            )
-
-        assert result['statusCode'] == 400
-        assert result['error'] == 'ValidationError'
-        assert 'exceeds the HealthOmics maximum' in result['message']
-        mock_s3.put_object.assert_not_called()
-        mock_omics.start_run.assert_not_called()
-        # The real quota is untouched outside the patch.
-        assert ga4ghwes_event_handler.PARAMETERS_FILE_MAX_BYTES == max_bytes
-
-    @patch('ga4ghwes_event_handler.s3_client')
-    @patch('ga4ghwes_event_handler.omics_client')
     def test_s3_put_failure_returns_500(self, mock_omics, mock_s3):
         """A failed upload surfaces as an error and no run is started."""
         mock_s3.put_object.side_effect = Exception('AccessDenied')

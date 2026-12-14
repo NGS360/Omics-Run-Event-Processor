@@ -17,7 +17,6 @@ API_SERVER = os.environ['API_SERVER']
 
 INLINE_PARAMETERS_MAX_BYTES = 256000
 INLINE_PARAMETERS_THRESHOLD_BYTES = INLINE_PARAMETERS_MAX_BYTES * 0.9
-PARAMETERS_FILE_MAX_BYTES = 104857600
 
 
 def _parameters_s3_key(project_id, wes_run_id) -> str:
@@ -126,16 +125,6 @@ def submit_omics_run(event) -> dict:
 
         if parameters_size <= INLINE_PARAMETERS_THRESHOLD_BYTES:
             kwargs['parameters'] = parameters
-        elif parameters_size > PARAMETERS_FILE_MAX_BYTES:
-            msg = (f"Run parameters are {parameters_size} bytes, which exceeds "
-                   f"the HealthOmics maximum of {PARAMETERS_FILE_MAX_BYTES} "
-                   f"bytes for a parameters file in S3")
-            logger.error(msg)
-            return {
-                'statusCode': 400,
-                'error': 'ValidationError',
-                'message': msg,
-            }
         else:
             parameters_uri = _offload_parameters_to_s3(
                 parameters_bytes, event['tags']['ProjectId'], wes_run_id
