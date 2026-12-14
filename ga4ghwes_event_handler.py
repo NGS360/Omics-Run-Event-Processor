@@ -73,12 +73,19 @@ def submit_omics_run(event) -> dict:
         kwargs = {
             'workflowId': workflow_id,
             'roleArn': os.environ['OMICS_ROLE_ARN'],
-            'parameters': event.get('parameters', {}),
             'outputUri': output_uri,
             'name': task_name,
             'tags': {'WESRunId': wes_run_id, **event.get('tags', {})},
             'retentionMode': 'REMOVE',
         }
+
+        # Pass parameters or parametersUri to omics, never both
+        if 'parameters' in event:
+            kwargs['parameters'] = event.get('parameters')
+        elif 'parametersUri' in event:
+            kwargs['parametersUri'] = event.get('parametersUri')
+        else:
+            kwargs['parameters'] = {}
 
         # Add optional parameters if provided
         engine_params = ['workflowVersionName', 'cacheId', 'storageType', 'storageCapacity', "networkingMode", "configurationName"]
